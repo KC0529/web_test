@@ -320,7 +320,7 @@
             <h3 style="margin-top: 30px;">3146A 控制面板</h3>
             <div class="control-grid">
             <div class="control-group control-wide fill-group fill-system" style="margin-bottom: 15px; font-size: 14px;">
-                <strong style="color: #555;">讀取與系統：</strong>
+                <strong style="color: #555;">讀取與系統 (R 系列)：</strong>
                 <div class="fill-buttons" style="display:flex; gap:8px; flex-wrap:wrap; margin-top: 8px;">
                     <button onclick="sendEscortCmd('R0')" class="btn-primary" style="padding: 6px 10px; font-size: 13px;">狀態(R0)</button>
                     <button onclick="sendEscortCmd('R1')" class="btn-primary" style="padding: 6px 10px; font-size: 13px;">主畫面(R1)</button>
@@ -329,7 +329,7 @@
                 </div>
             </div>
             <div class="control-group control-wide fill-group fill-function" style="margin-bottom: 15px; font-size: 14px;">
-                <strong style="color: #555;">功能切換：</strong>
+                <strong style="color: #555;">功能切換 (K 系列)：</strong>
                 <div class="fill-buttons" style="display:flex; gap:6px; flex-wrap:wrap; margin-top: 8px;">
                     <button onclick="sendEscortCmd('K1')" style="background:#6c757d; color:white; padding: 6px 10px; border:none; border-radius:4px; font-size: 13px;">Vdc</button>
                     <button onclick="sendEscortCmd('K2')" style="background:#6c757d; color:white; padding: 6px 10px; border:none; border-radius:4px; font-size: 13px;">Adc</button>
@@ -369,6 +369,7 @@
                 <div class="dashboard-item" style="border-right: 1px solid #ccc;">
                     <div class="dashboard-title">UT325 溫度 (°C)</div>
                     <div class="dashboard-value" id="tempValue" style="color: blue;">--</div>
+                    <div id="ut325DataStatus" style="font-size:12px; color:#64748b; margin-top:4px; line-height:1.4;">等待更新</div>
                 </div>
                 <div class="dashboard-item" style="border-right: 1px solid #ccc;">
                     <div class="dashboard-title">3316E 負載 (V / A)</div>
@@ -437,29 +438,78 @@
             }
         });
 
-        // 🌟 自動向本地的 Python API 抓取 UT325 溫度
-        async function fetchUT325Temperature() {
-            try {
-                // 向剛剛啟動的獨立 Python 伺服器發送請求
-                const response = await fetch('http://127.0.0.1:5000/api/data');
-                const data = await response.json();
-                
-                if (data.temperature === 0) {
-                    document.getElementById('tempValue').innerText = '斷線';
-                    document.getElementById('tempValue').style.color = '#7f8c8d';
-                    lastTemp = ""; 
-                } else {
-                    lastTemp = data.temperature;
-                    document.getElementById('tempValue').innerText = data.temperature.toFixed(1);
-                    document.getElementById('tempValue').style.color = 'blue';
-                }
-            } catch (error) {
-                // 若 Python 伺服器沒開，不會阻礙網頁運作
-                document.getElementById('tempValue').innerText = '伺服器未開啟';
-                lastTemp = "";
+        // UT325: valid temperature and data freshness are separate states.
+        let ut325PollTimer = null;
+        let ut325Request = null;
+        let ut325FreshUntil = 0;
+        let ut325PollingStopped = false;
+
+        function showUT325Unavailable(message, detail = '') {
+            lastTemp = '';
+            ut325FreshUntil = 0;
+            document.getElementById('tempValue').innerText = message;
+            document.getElementById('tempValue').style.color = '#7f8c8d';
+            const status = document.getElementById('ut325DataStatus');
+            status.textContent = detail;
+        }
+
+        function expireUT325Reading() {
+            if (lastTemp !== '' && Date.now() > ut325FreshUntil) {
+                showUT325Unavailable('讀值逾時', '已清除舊值，等待新資料');
             }
         }
-        setInterval(fetchUT325Temperature, 1000);
+
+        async function fetchUT325Temperature() {
+            if (ut325PollingStopped) return;
+            const controller = new AbortController();
+            ut325Request = controller;
+            const timeout = setTimeout(() => controller.abort(), 2500);
+            try {
+                const response = await fetch('http://127.0.0.1:5000/api/data', {
+                    signal: controller.signal, cache: 'no-store', credentials: 'omit',
+                    targetAddressSpace: 'loopback'
+                });
+                if (!response.ok) throw new Error('HTTP ' + response.status);
+                const data = await response.json();
+                if (ut325PollingStopped) return;
+                if (data.device !== 'UT325' || typeof data.status !== 'string') {
+                    throw new Error('後端格式不符，請改用同一資料夾內的修正版 gpib_server.py');
+                }
+                const status = document.getElementById('ut325DataStatus');
+                status.title = '原始資料：' + (data.last_raw || '尚無封包') + '\n' + (data.last_error || '');
+                if (data.status === 'online' && data.connected === true
+                    && typeof data.temperature === 'number' && Number.isFinite(data.temperature)
+                    && typeof data.age_seconds === 'number' && data.age_seconds >= 0 && data.age_seconds <= 5
+                    && typeof data.sample_at === 'string' && Number.isFinite(Date.parse(data.sample_at))
+                    && Number.isInteger(data.sequence) && data.unit === 'C') {
+                    lastTemp = data.temperature;
+                    ut325FreshUntil = Date.now() + Math.max(0, 5000 - data.age_seconds * 1000);
+                    document.getElementById('tempValue').innerText = lastTemp.toFixed(1);
+                    document.getElementById('tempValue').style.color = 'blue';
+                    status.textContent = '更新：' + new Date(data.sample_at).toLocaleTimeString();
+                } else if (data.status === 'online') {
+                    throw new Error('溫度或更新時間資訊無效');
+                } else {
+                    const labels = {offline:'設備離線', waiting:'等待資料', stale:'讀值逾時', format_error:'資料格式不符'};
+                    showUT325Unavailable(labels[data.status] || '狀態未知', data.message || '');
+                }
+            } catch (error) {
+                if (!ut325PollingStopped) {
+                    showUT325Unavailable('API 連線失敗', error.message + '；請檢查 Python、CORS 或瀏覽器區域網路權限');
+                }
+            } finally {
+                clearTimeout(timeout);
+                if (!ut325PollingStopped) ut325PollTimer = setTimeout(fetchUT325Temperature, 1000);
+            }
+        }
+
+        function stopUT325Polling() {
+            ut325PollingStopped = true;
+            clearTimeout(ut325PollTimer);
+            if (ut325Request) ut325Request.abort();
+        }
+
+        fetchUT325Temperature();
 
         // ================= 硬體連線邏輯 (Web Serial) =================
         async function connectArduino() {
@@ -541,16 +591,14 @@
             if (isProdigitConnected && prodigitWS && prodigitWS.readyState === WebSocket.OPEN) {
                 prodigitWS.send('READ_V_I');
             }
-
-            if (lastTemp !== "") {
-                chart.data.labels.push(new Date().toLocaleTimeString());
-                chart.data.datasets[0].data.push(lastTemp);
-                if (chart.data.labels.length > 15) {
-                    chart.data.labels.shift();
-                    chart.data.datasets[0].data.shift();
-                }
-                chart.update();
+            expireUT325Reading();
+            chart.data.labels.push(new Date().toLocaleTimeString());
+            chart.data.datasets[0].data.push(lastTemp === '' ? null : lastTemp);
+            if (chart.data.labels.length > 15) {
+                chart.data.labels.shift();
+                chart.data.datasets[0].data.shift();
             }
+            chart.update();
             logData();
         }
 
@@ -761,6 +809,7 @@
 
         async function stopAndDownload() {
             if (!confirm("確定要停止並下載 CSV 嗎？")) return;
+            stopUT325Polling();
             clearInterval(pollTimer);
             let csvContent = "\uFEFF" + csvData.map(e => e.join(",")).join("\n");
             const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
