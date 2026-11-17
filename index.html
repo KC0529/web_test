@@ -451,6 +451,7 @@
             document.getElementById('tempValue').style.color = '#7f8c8d';
             const status = document.getElementById('ut325DataStatus');
             status.textContent = detail;
+            status.hidden = false;
         }
 
         function expireUT325Reading() {
@@ -486,7 +487,8 @@
                     ut325FreshUntil = Date.now() + Math.max(0, 5000 - data.age_seconds * 1000);
                     document.getElementById('tempValue').innerText = lastTemp.toFixed(1);
                     document.getElementById('tempValue').style.color = 'blue';
-                    status.textContent = '更新：' + new Date(data.sample_at).toLocaleTimeString();
+                    status.textContent = '';
+                    status.hidden = true;
                 } else if (data.status === 'online') {
                     throw new Error('溫度或更新時間資訊無效');
                 } else {
