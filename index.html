@@ -381,7 +381,7 @@
                 </div>
             </div>
 
-            <p class="chart-note">溫度曲線顯示最近 15 筆；CSV 保留完整記錄</p>
+            <p class="chart-note">溫度曲線顯示本次記錄開始至目前的全部資料；每 1000 毫秒更新</p>
             <div class="temperature-chart">
                 <canvas id="tempChart"></canvas>
             </div>
@@ -580,7 +580,7 @@
                 document.getElementById('mainControl').classList.remove("disabled-layer");
                 document.getElementById('stopBtn').style.display = "block";
                 if (!pollTimer) {
-                    pollTimer = setInterval(syncDataEvery500ms, 500);
+                    pollTimer = setInterval(syncDataEvery1000ms, 1000);
                 }
             }
             if (isArduinoConnected && isEscortConnected && isProdigitConnected) {
@@ -589,17 +589,14 @@
         }
 
         // ================= 自動取樣與記錄 =================
-        async function syncDataEvery500ms() {
+        async function syncDataEvery1000ms() {
             if (isProdigitConnected && prodigitWS && prodigitWS.readyState === WebSocket.OPEN) {
                 prodigitWS.send('READ_V_I');
             }
             expireUT325Reading();
             chart.data.labels.push(new Date().toLocaleTimeString());
             chart.data.datasets[0].data.push(lastTemp === '' ? null : lastTemp);
-            if (chart.data.labels.length > 15) {
-                chart.data.labels.shift();
-                chart.data.datasets[0].data.shift();
-            }
+            // Keep every sample from the start of this recording.
             chart.update();
             logData();
         }
