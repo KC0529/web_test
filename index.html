@@ -29,7 +29,8 @@
             padding: 7px 9px !important; font-size: 15px !important;
             min-width: 0; min-height: 36px; border: 1px solid #cbd5e1; border-radius: 5px;
         }
-        .btn-stop { background: #d9534f; padding: 7px 14px; font-size: 16px; }
+        .btn-recording { background: #007bff; padding: 7px 14px; font-size: 16px; }
+        .btn-recording[data-recording="true"] { background: #d9534f; }
         .btn-primary { background: #007bff; }
         .btn-success { background: #28a745; }
         .btn-warning { background: #ffc107; color: black; }
@@ -100,6 +101,8 @@
         .dashboard-item { min-width: 0; padding: 0 7px; text-align: center; }
         .dashboard-title { font-size: 13px; color: #536278; margin-bottom: 5px; font-weight: 700; line-height: 1.4; }
         .dashboard-value { font-size: clamp(23px, 1.7vw, 34px); font-weight: 700; line-height: 1.35; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+        .chart-toolbar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px 10px; }
+        .chart-reset { min-height: 34px; padding: 5px 10px; font-size: 14px; }
         .chart-note { margin: 0; text-align: right; color: #64748b; font-size: 12px; }
         .monitor-panel .temperature-chart { position: relative; flex: 1 1 0; height: 0; min-height: 200px; }
         .temperature-chart > canvas { position: absolute; inset: 0; }
@@ -227,7 +230,7 @@
     <div id="commandFeedback" class="command-feedback" role="status" aria-live="polite" aria-atomic="true" hidden></div>
     <div class="header">
         <h1>Web Serial 硬體監測面板</h1>
-        <button class="btn-stop" onclick="stopAndDownload()" id="stopBtn" style="display:none;">⏹ 停止並下載 CSV</button>
+        <button class="btn-recording" type="button" onclick="toggleRecording()" id="recordingBtn" hidden>開始新記錄</button>
     </div>
 
     <!-- 授權連線區塊 -->
@@ -381,7 +384,10 @@
                 </div>
             </div>
 
-            <p class="chart-note">溫度曲線顯示本次記錄開始至目前的全部資料；每 1000 毫秒更新</p>
+            <div class="chart-toolbar">
+                <button class="btn-primary chart-reset" type="button" onclick="resetTemperatureChart()" title="清空目前的溫度曲線，保留已記錄的 CSV 資料">重置溫度曲線</button>
+                <p class="chart-note" id="recordingStatus" role="status">儀器連線後開始記錄</p>
+            </div>
             <div class="temperature-chart">
                 <canvas id="tempChart"></canvas>
             </div>
@@ -417,7 +423,9 @@
         let isProdigitConnected = false;
         let prodigitWS; 
 
-        let csvData = [["Timestamp", "UT325 Temp (°C)", "3146A Value", "3316E Voltage (V)", "3316E Current (A)"]]; 
+        const csvHeader = ["Timestamp", "UT325 Temp (°C)", "3146A Value", "3316E Voltage (V)", "3316E Current (A)"];
+        let csvData = [];
+        let isRecording = false;
         let lastTemp = "";
         let lastEscort = "";
         let lastProdigitVolt = "";
@@ -439,10 +447,7 @@
         });
 
         // UT325: valid temperature and data freshness are separate states.
-        let ut325PollTimer = null;
-        let ut325Request = null;
         let ut325FreshUntil = 0;
-        let ut325PollingStopped = false;
 
         function showUT325Unavailable(message, detail = '') {
             lastTemp = '';
@@ -461,9 +466,7 @@
         }
 
         async function fetchUT325Temperature() {
-            if (ut325PollingStopped) return;
             const controller = new AbortController();
-            ut325Request = controller;
             const timeout = setTimeout(() => controller.abort(), 2500);
             try {
                 const response = await fetch('http://127.0.0.1:5000/api/data', {
@@ -472,7 +475,6 @@
                 });
                 if (!response.ok) throw new Error('HTTP ' + response.status);
                 const data = await response.json();
-                if (ut325PollingStopped) return;
                 if (data.device !== 'UT325' || typeof data.status !== 'string') {
                     throw new Error('後端格式不符，請改用同一資料夾內的修正版 gpib_server.py');
                 }
@@ -496,19 +498,11 @@
                     showUT325Unavailable(labels[data.status] || '狀態未知', data.message || '');
                 }
             } catch (error) {
-                if (!ut325PollingStopped) {
-                    showUT325Unavailable('API 連線失敗', error.message + '；請檢查 Python、CORS 或瀏覽器區域網路權限');
-                }
+                showUT325Unavailable('API 連線失敗', error.message + '；請檢查 Python、CORS 或瀏覽器區域網路權限');
             } finally {
                 clearTimeout(timeout);
-                if (!ut325PollingStopped) ut325PollTimer = setTimeout(fetchUT325Temperature, 1000);
+                setTimeout(fetchUT325Temperature, 1000);
             }
-        }
-
-        function stopUT325Polling() {
-            ut325PollingStopped = true;
-            clearTimeout(ut325PollTimer);
-            if (ut325Request) ut325Request.abort();
         }
 
         fetchUT325Temperature();
@@ -578,8 +572,8 @@
         function checkAllConnected() {
             if (isArduinoConnected || isEscortConnected || isProdigitConnected) {
                 document.getElementById('mainControl').classList.remove("disabled-layer");
-                document.getElementById('stopBtn').style.display = "block";
                 if (!pollTimer) {
+                    startRecording();
                     pollTimer = setInterval(syncDataEvery1000ms, 1000);
                 }
             }
@@ -596,9 +590,14 @@
             expireUT325Reading();
             chart.data.labels.push(new Date().toLocaleTimeString());
             chart.data.datasets[0].data.push(lastTemp === '' ? null : lastTemp);
-            // Keep every sample from the start of this recording.
             chart.update();
-            logData();
+            if (isRecording) logData();
+        }
+
+        function resetTemperatureChart() {
+            chart.data.labels.length = 0;
+            chart.data.datasets[0].data.length = 0;
+            chart.update();
         }
 
         async function readLoop(port, callback) {
@@ -806,19 +805,48 @@
             return sent;
         }
 
-        async function stopAndDownload() {
-            if (!confirm("確定要停止並下載 CSV 嗎？")) return;
-            stopUT325Polling();
-            clearInterval(pollTimer);
-            let csvContent = "\uFEFF" + csvData.map(e => e.join(",")).join("\n");
+        function updateRecordingControls() {
+            const button = document.getElementById('recordingBtn');
+            button.hidden = false;
+            button.dataset.recording = String(isRecording);
+            button.textContent = isRecording ? '⏹ 停止並下載 CSV' : '開始新記錄';
+            document.getElementById('recordingStatus').textContent = isRecording
+                ? '溫度曲線每秒更新 · CSV 記錄中'
+                : '溫度曲線每秒更新 · CSV 已停止記錄';
+        }
+
+        function startRecording() {
+            csvData = [csvHeader];
+            resetTemperatureChart();
+            isRecording = true;
+            updateRecordingControls();
+        }
+
+        function toggleRecording() {
+            if (isRecording) {
+                stopAndDownload();
+            } else {
+                startRecording();
+            }
+        }
+
+        function stopAndDownload() {
+            if (!isRecording || !confirm("確定要停止本次記錄並下載 CSV 嗎？")) return;
+            const csvContent = "\uFEFF" + csvData.map(e => e.join(",")).join("\n");
             const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
             const link = document.createElement("a");
-            link.href = URL.createObjectURL(blob);
+            const downloadUrl = URL.createObjectURL(blob);
+            link.href = downloadUrl;
             link.download = `三機整合測試紀錄_${new Date().getTime()}.csv`;
             document.body.appendChild(link);
-            link.click();
-            document.body.removeChild(link);
-            document.getElementById('mainControl').classList.add("disabled-layer");
+            try {
+                link.click();
+            } finally {
+                link.remove();
+                setTimeout(() => URL.revokeObjectURL(downloadUrl), 1000);
+            }
+            isRecording = false;
+            updateRecordingControls();
         }
     </script>
 </body>
