@@ -102,7 +102,9 @@
         .dashboard-title { font-size: 13px; color: #536278; margin-bottom: 5px; font-weight: 700; line-height: 1.4; }
         .dashboard-value { font-size: clamp(23px, 1.7vw, 34px); font-weight: 700; line-height: 1.35; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
         .chart-toolbar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px 10px; }
-        .chart-reset { min-height: 34px; padding: 5px 10px; font-size: 14px; }
+        .chart-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+        .chart-action { min-height: 34px; padding: 5px 10px; font-size: 14px; }
+        .chart-pause[data-paused="true"] { background: #28a745; color: white; }
         .chart-note { margin: 0; text-align: right; color: #64748b; font-size: 12px; }
         .monitor-panel .temperature-chart { position: relative; flex: 1 1 0; height: 0; min-height: 200px; }
         .temperature-chart > canvas { position: absolute; inset: 0; }
@@ -385,7 +387,10 @@
             </div>
 
             <div class="chart-toolbar">
-                <button class="btn-primary chart-reset" type="button" onclick="resetTemperatureChart()" title="清空目前的溫度曲線，保留已記錄的 CSV 資料">重置溫度曲線</button>
+                <div class="chart-actions">
+                    <button class="btn-primary chart-action" type="button" onclick="resetTemperatureChart()" title="清空目前的溫度曲線，保留已記錄的 CSV 資料">重置溫度曲線</button>
+                    <button class="btn-warning chart-action chart-pause" id="chartPauseBtn" type="button" onclick="toggleTemperatureChartPause()" title="切換曲線顯示的暫停與繼續">暫停曲線</button>
+                </div>
                 <p class="chart-note" id="recordingStatus" role="status">儀器連線後開始記錄</p>
             </div>
             <div class="temperature-chart">
@@ -432,6 +437,8 @@
         let lastProdigitCurr = "";
         let pollTimer; 
         let chartStartedAt = performance.now();
+        let isChartPaused = false;
+        const pendingChartSamples = [];
 
         function formatElapsedTime(value) {
             const seconds = Math.max(0, Math.floor(value));
@@ -602,14 +609,40 @@
                 prodigitWS.send('READ_V_I');
             }
             expireUT325Reading();
-            chart.data.labels.push((performance.now() - chartStartedAt) / 1000);
-            chart.data.datasets[0].data.push(lastTemp === '' ? null : lastTemp);
-            chart.update();
+            const elapsedSeconds = (performance.now() - chartStartedAt) / 1000;
+            const temperature = lastTemp === '' ? null : lastTemp;
+            if (isChartPaused) {
+                pendingChartSamples.push({ elapsedSeconds, temperature });
+            } else {
+                appendTemperatureSample(elapsedSeconds, temperature);
+                chart.update();
+            }
             if (isRecording) logData();
+        }
+
+        function appendTemperatureSample(elapsedSeconds, temperature) {
+            chart.data.labels.push(elapsedSeconds);
+            chart.data.datasets[0].data.push(temperature);
+        }
+
+        function toggleTemperatureChartPause() {
+            isChartPaused = !isChartPaused;
+            const button = document.getElementById('chartPauseBtn');
+            button.dataset.paused = String(isChartPaused);
+            button.textContent = isChartPaused ? '繼續曲線' : '暫停曲線';
+            if (!isChartPaused) {
+                for (const sample of pendingChartSamples) {
+                    appendTemperatureSample(sample.elapsedSeconds, sample.temperature);
+                }
+                pendingChartSamples.length = 0;
+                chart.update();
+            }
+            updateChartStatus();
         }
 
         function resetTemperatureChart() {
             chartStartedAt = performance.now();
+            pendingChartSamples.length = 0;
             chart.data.labels.length = 0;
             chart.data.datasets[0].data.length = 0;
             chart.update();
@@ -825,9 +858,13 @@
             button.hidden = false;
             button.dataset.recording = String(isRecording);
             button.textContent = isRecording ? '⏹ 停止並下載 CSV' : '開始新記錄';
-            document.getElementById('recordingStatus').textContent = isRecording
-                ? '溫度曲線每秒更新 · CSV 記錄中'
-                : '溫度曲線每秒更新 · CSV 已停止記錄';
+            updateChartStatus();
+        }
+
+        function updateChartStatus() {
+            const chartStatus = isChartPaused ? '曲線已暫停' : '溫度曲線每秒更新';
+            const csvStatus = isRecording ? 'CSV 記錄中' : 'CSV 已停止記錄';
+            document.getElementById('recordingStatus').textContent = `${chartStatus} · ${csvStatus}`;
         }
 
         function startRecording() {
